@@ -1,4 +1,5 @@
 const jwt = require('jsonwebtoken');
+const { getRedisClient } = require('../config/redis');
 
 const authMiddleware = async (req, res, next) => {
     try {
@@ -22,8 +23,30 @@ const authMiddleware = async (req, res, next) => {
             });
         }
 
-        // Verify token
+        // Verify token signature and expiry
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+        // ── Redis blacklist check ──────────────────────────────────────────────
+        // If the user already logged out, this token is blacklisted in Redis.
+        // We MUST check this AFTER jwt.verify() so we don't hit Redis for
+        // tokens that are already expired/invalid.
+        try {
+            const redis = getRedisClient();
+            const isBlacklisted = await redis.get(`blacklist:${token}`);
+
+            if (isBlacklisted) {
+                return res.status(401).json({
+                    success: false,
+                    message: 'Token has been invalidated. Please login again.'
+                });
+            }
+        } catch (redisErr) {
+            // If Redis is down, degrade gracefully — allow the request through.
+            // This is a deliberate trade-off: availability > strict blacklisting
+            // during Redis outages.
+            console.error('[Redis] Blacklist check failed (degrading gracefully):', redisErr.message);
+        }
+        // ─────────────────────────────────────────────────────────────────────
 
         // Add user info to request object
         req.user = decoded;

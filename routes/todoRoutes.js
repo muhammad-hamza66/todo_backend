@@ -2,12 +2,18 @@ const express = require('express');
 const router = express.Router();
 const Todo = require('../models/Todo');
 const authMiddleware = require('../middleware/authMiddleware');
+const cacheMiddleware = require('../middleware/cacheMiddleware');
+const { invalidateUserTodosCache } = require('../helpers/cacheInvalidator');
 
 // All routes here are protected
 router.use(authMiddleware);
 
-// Get all todos for a user
-router.get('/', async (req, res) => {
+// ─────────────────────────────────────────────────────────────────────────────
+// GET all todos for a user
+// Cache hit  → served from Redis (fast)
+// Cache miss → fetched from MongoDB, then stored in Redis for 5 minutes
+// ─────────────────────────────────────────────────────────────────────────────
+router.get('/', cacheMiddleware(300), async (req, res) => {
     try {
         const todos = await Todo.find({ user: req.user.userId }).sort({ createdAt: -1 });
         res.status(200).json({
@@ -23,10 +29,13 @@ router.get('/', async (req, res) => {
     }
 });
 
-// Create a new todo
+// ─────────────────────────────────────────────────────────────────────────────
+// POST — Create a new todo
+// Invalidates cache so the next GET reflects the new data
+// ─────────────────────────────────────────────────────────────────────────────
 router.post('/', async (req, res) => {
     try {
-        const { title, description } = req.body;
+        const { title, description, image } = req.body;
 
         if (!title) {
             return res.status(400).json({
@@ -38,10 +47,14 @@ router.post('/', async (req, res) => {
         const newTodo = new Todo({
             user: req.user.userId,
             title,
-            description
+            description,
+            image: image || null
         });
 
         const todo = await newTodo.save();
+
+        // Bust the cache for this user
+        await invalidateUserTodosCache(req.user.userId);
 
         res.status(201).json({
             success: true,
@@ -56,10 +69,13 @@ router.post('/', async (req, res) => {
     }
 });
 
-// Update a todo
+// ─────────────────────────────────────────────────────────────────────────────
+// PUT — Update a todo
+// Invalidates cache after successful update
+// ─────────────────────────────────────────────────────────────────────────────
 router.put('/:id', async (req, res) => {
     try {
-        const { title, description, completed } = req.body;
+        const { title, description, completed, image } = req.body;
 
         let todo = await Todo.findById(req.params.id);
 
@@ -78,11 +94,17 @@ router.put('/:id', async (req, res) => {
             });
         }
 
+        const updateFields = { title, description, completed };
+        if (image !== undefined) updateFields.image = image;
+
         todo = await Todo.findByIdAndUpdate(
             req.params.id,
-            { $set: { title, description, completed } },
+            { $set: updateFields },
             { new: true }
         );
+
+        // Bust the cache for this user
+        await invalidateUserTodosCache(req.user.userId);
 
         res.status(200).json({
             success: true,
@@ -97,7 +119,10 @@ router.put('/:id', async (req, res) => {
     }
 });
 
-// Delete a todo
+// ─────────────────────────────────────────────────────────────────────────────
+// DELETE — Delete a todo
+// Invalidates cache after successful deletion
+// ─────────────────────────────────────────────────────────────────────────────
 router.delete('/:id', async (req, res) => {
     try {
         const todo = await Todo.findById(req.params.id);
@@ -118,6 +143,9 @@ router.delete('/:id', async (req, res) => {
         }
 
         await Todo.findByIdAndDelete(req.params.id);
+
+        // Bust the cache for this user
+        await invalidateUserTodosCache(req.user.userId);
 
         res.status(200).json({
             success: true,

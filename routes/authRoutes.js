@@ -2,10 +2,15 @@ const express = require('express');
 const router = express.Router();
 const User = require('../models/User');
 const jwt = require('jsonwebtoken');
+const authMiddleware = require('../middleware/authMiddleware');
+const { getRedisClient } = require('../config/redis');
 
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/auth/register
+// ─────────────────────────────────────────────────────────────────────────────
 router.post('/register', async (req, res) => {
     try {
-        const { username, email, password } = req.body;
+        const { username, email, password, profileImage } = req.body;
 
         // Validation
         if (!username || !email || !password) {
@@ -39,7 +44,8 @@ router.post('/register', async (req, res) => {
         const user = new User({
             username,
             email,
-            password
+            password,
+            profileImage: profileImage || null
         });
 
         await user.save();
@@ -69,6 +75,9 @@ router.post('/register', async (req, res) => {
 });
 
 
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/auth/login
+// ─────────────────────────────────────────────────────────────────────────────
 router.post('/login', async (req, res) => {
     try {
         const { email, password } = req.body;
@@ -128,6 +137,51 @@ router.post('/login', async (req, res) => {
         res.status(500).json({
             success: false,
             message: 'Server error during login'
+        });
+    }
+});
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/auth/logout  (protected)
+// Blacklists the JWT token in Redis so it cannot be reused.
+// The TTL is set to the token's remaining lifetime — so it auto-expires from
+// Redis exactly when the token would have expired anyway.
+// ─────────────────────────────────────────────────────────────────────────────
+router.post('/logout', authMiddleware, async (req, res) => {
+    try {
+        const authHeader = req.headers.authorization;
+        const token = authHeader && authHeader.split(' ')[1];
+
+        if (!token) {
+            return res.status(400).json({
+                success: false,
+                message: 'No token provided'
+            });
+        }
+
+        // Decode the token (already verified by authMiddleware, so safe to decode)
+        const decoded = jwt.decode(token);
+        const now = Math.floor(Date.now() / 1000);
+        const ttl = decoded.exp - now; // seconds until token naturally expires
+
+        if (ttl > 0) {
+            const redis = getRedisClient();
+            const blacklistKey = `blacklist:${token}`;
+            await redis.setex(blacklistKey, ttl, '1');
+            console.log(`🚫 [Redis] Token blacklisted → TTL: ${ttl}s → user: ${decoded.username}`);
+        }
+
+        res.status(200).json({
+            success: true,
+            message: 'Logged out successfully'
+        });
+
+    } catch (error) {
+        console.error('Logout error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Server error during logout'
         });
     }
 });
